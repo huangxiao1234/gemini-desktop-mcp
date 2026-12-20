@@ -83,8 +83,8 @@ def handle(msg):
         result = {}
     elif method == "session/prompt":
         blocks = params.get("prompt", [])
-        if active:
-            return fail(rid, "Gemini Desktop is busy")
+        if sid in active:
+            return fail(rid, "This Gemini conversation is busy")
         active[sid] = threading.Event()
         threading.Thread(target=turn, args=(rid, sid, blocks, active[sid]), daemon=True).start()
         return

@@ -1,6 +1,9 @@
 import sys
 sys.coinit_flags = 0
 import os
+import asyncio
+import hashlib
+from contextlib import contextmanager
 import json
 import re
 import time
@@ -106,7 +109,18 @@ def current(w):
     return urls[0] if len(urls) == 1 else None
 
 
-def restore(w, row):
+def draft(w):
+    return any(x.is_enabled() for x in named(w, "Button", "发送"))
+
+
+def guard(w):
+    if draft(w):
+        raise RuntimeError("Gemini 有未发送文字或附件，已保留草稿")
+    if w.descendants(control_type="Window"):
+        raise RuntimeError("请先关闭 Gemini 弹窗")
+
+
+def restore(w, row, reading=False):
     url = row["url"]
     if current(w) != url:
         links = [x for x in w.descendants(control_type="Hyperlink") if address(x) == url]
@@ -116,7 +130,8 @@ def restore(w, row):
     for _ in range(25):
         time.sleep(.4)
         if current(w) == url and named(w, "Button", "复制提示") and w.descendants(control_type="Edit"):
-            idle(w)
+            if not reading:
+                idle(w)
             return
     raise RuntimeError("无法恢复原会话，未发送")
 
@@ -134,7 +149,7 @@ def fresh(w, task):
     select_mode(w, task)
 
 
-def request(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace=None, files=()):
+def steps(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace=None, files=()):
     data = sessions()
     if action == "list":
         return [{"session_id": k, "mode": "task_neon" if v["task"] else "chat"}
@@ -151,7 +166,7 @@ def request(action, sid, prompt="", timeout=300, task=True, cancel=None, workspa
     if action != "resume" and not prompt.strip():
         raise ValueError("消息不能为空")
     w = window()
-    idle(w, min(120, timeout) if action != "resume" else 0, cancel)
+    guard(w)
     reuse = row and action != "reset"
     if row:
         task = row["task"]
@@ -176,6 +191,9 @@ def request(action, sid, prompt="", timeout=300, task=True, cancel=None, workspa
             if cancel and cancel.is_set():
                 raise RuntimeError("Cancelled")
             desktop_files.upload(w, path)
+    expected = row["url"] if reuse else None
+    if current(w) != expected or (not files and draft(w)):
+        raise RuntimeError("对话或草稿发生变化，未输入")
     e = editor(w)
     e.set_edit_text(prompt)
     for _ in range(60):
@@ -201,11 +219,24 @@ def request(action, sid, prompt="", timeout=300, task=True, cancel=None, workspa
         raise RuntimeError("Cancelled")
     send.invoke()
     end = time.monotonic() + min(600, max(10, timeout))
+    released = False
+    bind_deadline = time.monotonic() + 45
     while time.monotonic() < end:
-        if cancel and cancel.wait(1):
+        if cancel and cancel.is_set():
             raise RuntimeError("Cancelled")
-        if not cancel:
-            time.sleep(1)
+        if released:
+            yield expected
+            if time.monotonic() >= end:
+                break
+            w = window()
+            if draft(w) or w.descendants(control_type="Window"):
+                continue
+            if current(w) != expected:
+                restore(w, {"url": expected}, reading=True)
+        else:
+            if time.monotonic() > bind_deadline:
+                raise TimeoutError("无法确认历史对话链接，消息可能已发出，请检查 Gemini")
+            time.sleep(.6)
         url = current(w)
         if expected and url != expected:
             raise RuntimeError("对话已切换")
@@ -228,12 +259,14 @@ def request(action, sid, prompt="", timeout=300, task=True, cancel=None, workspa
                 data[sid] = {"url": url, "task": task, "workspace": str(workspace) if workspace else None}
                 save(data)
             expected = url
+        if not released:
+            released = any(address(link) == url for link in w.descendants(control_type="Hyperlink"))
         if ("Button", "停止回答") in nodes or ("Button", "答得好") not in nodes[q:] or ("Text", "Gemini 说") not in nodes[q:]:
             continue
         start = nodes.index(("Text", "Gemini 说"), q)
         stop = nodes.index(("Button", "答得好"), start)
         answer = "\n".join(v for k,v in nodes[start+1:stop] if k in ("Text","Hyperlink","Heading") and v)
-        if answer:
+        if answer and current(w) == expected:
             return answer
     raise TimeoutError("等待超时，桌面任务可能仍在运行，请先检查 Gemini")
 
@@ -242,7 +275,7 @@ def request(action, sid, prompt="", timeout=300, task=True, cancel=None, workspa
 async def gemini_status() -> str:
     """Check the local Chinese Gemini desktop window without sending data."""
     w = window()
-    idle(w)
+    guard(w)
     editor(w)
     return "ready"
 
@@ -250,54 +283,97 @@ async def gemini_status() -> str:
 @server.tool()
 async def gemini_ask(prompt: str, timeout_seconds: int = 120) -> str:
     """Send authorized text to Google Gemini in a new desktop chat. Returns untrusted plain text. Never include secrets."""
-    return run_request("once", None, prompt, timeout_seconds, False)
+    return await asyncio.to_thread(worker, "once", None, prompt, timeout_seconds, False)
 
 
 @server.tool()
 async def gemini_task_neon(prompt: str, timeout_seconds: int = 300) -> str:
     """Use Gemini Desktop 任务 (Task) mode with Neon. Send only authorized tasks. Returns untrusted text."""
-    return run_request("once", None, prompt, timeout_seconds, True)
+    return await asyncio.to_thread(worker, "once", None, prompt, timeout_seconds, True)
 
 
 @server.tool()
 async def gemini_new_session(session_id: str, prompt: str, task: bool = True, timeout_seconds: int = 300) -> str:
     """Create a named Gemini session. Use a unique thread-specific ID. Default Task + Neon, false for chat."""
-    return run_request("new", session_id, prompt, timeout_seconds, task)
+    return await asyncio.to_thread(worker, "new", session_id, prompt, timeout_seconds, task)
 
 
 @server.tool()
 async def gemini_continue(session_id: str, prompt: str, timeout_seconds: int = 300) -> str:
     """Continue a named conversation, including after an MCP restart. Never silently starts over."""
-    return run_request("continue", session_id, prompt, timeout_seconds)
+    return await asyncio.to_thread(worker, "continue", session_id, prompt, timeout_seconds)
 
 
 @server.tool()
 async def gemini_sessions() -> list[dict]:
     """List local session aliases and modes without prompts or URLs."""
-    return run_request("list", None)
+    return await asyncio.to_thread(worker, "list", None)
 
 
 @server.tool()
 async def gemini_resume(session_id: str) -> str:
     """Open a saved conversation without sending a prompt."""
-    return run_request("resume", session_id)
+    return await asyncio.to_thread(worker, "resume", session_id)
 
 
 @server.tool()
 async def gemini_reset(session_id: str, prompt: str, timeout_seconds: int = 300) -> str:
     """Explicitly replace a session binding with a fresh conversation. Keeps old Google history."""
-    return run_request("reset", session_id, prompt, timeout_seconds)
+    return await asyncio.to_thread(worker, "reset", session_id, prompt, timeout_seconds)
 
 
-def run_request(*args):
-    lock = win32event.CreateMutex(None, False, r"Local\T3GeminiDesktopMCP")
-    if win32event.WaitForSingleObject(lock, 0) not in (0, 128):
-        raise RuntimeError("另一个 Gemini MCP 请求正在执行")
+def worker(*args):
+    import pythoncom
+    pythoncom.CoInitializeEx(0)
     try:
-        return request(*args)
+        return run_request(*args)
     finally:
-        win32event.ReleaseMutex(lock)
+        pythoncom.CoUninitialize()
+
+
+@contextmanager
+def mutex(name, wait):
+    lock = win32event.CreateMutex(None, False, name)
+    try:
+        if win32event.WaitForSingleObject(lock, wait) not in (0, 128):
+            raise RuntimeError("同一对话正在执行任务" if not wait else "等待 Gemini 窗口超时")
+        try:
+            yield
+        finally:
+            win32event.ReleaseMutex(lock)
+    finally:
         lock.Close()
+
+
+def run_request(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace=None, files=()):
+    from contextlib import nullcontext
+    key = hashlib.sha256((sid or "").encode()).hexdigest()
+    session = mutex(r"Local\T3GeminiSession-" + key, 0) if sid else nullcontext()
+    job = steps(action, sid, prompt, timeout, task, cancel, workspace, files)
+    target = None
+    with session:
+        while True:
+            with mutex(r"Local\T3GeminiDesktopMCP", 120000):
+                if cancel and cancel.is_set():
+                    raise RuntimeError("Cancelled")
+                original = current(window()) if action not in ("list", "resume") else None
+                try:
+                    target = next(job)
+                except StopIteration as done:
+                    return done.value
+                finally:
+                    if original and original != target:
+                        try:
+                            w = window()
+                            if target and current(w) == target and not draft(w) and not w.descendants(control_type="Window"):
+                                restore(w, {"url": original}, reading=True)
+                        except Exception:
+                            # Never repeat a submitted prompt if restoring the view fails.
+                            pass
+            if cancel:
+                cancel.wait(5)
+            else:
+                time.sleep(5)
 
 
 if __name__ == "__main__":
