@@ -18,7 +18,11 @@ class ParallelTests(unittest.TestCase):
             sent.set()
             resume.wait(5)
 
-        with patch.object(server, "steps", job), patch.object(server, "window"), \
+        real_mutex = server.mutex
+        def isolated(name, wait):
+            return real_mutex(name + "-unit-test", wait)
+
+        with patch.object(server, "mutex", isolated), patch.object(server, "steps", job), patch.object(server, "window"), \
                 patch.object(server, "current", return_value=None), patch.object(server.time, "sleep", wait), \
                 ThreadPoolExecutor(2) as pool:
             first = pool.submit(server.run_request, "new", "first")

@@ -149,6 +149,29 @@ def fresh(w, task):
     select_mode(w, task)
 
 
+def normalize(text):
+    return "".join(text.split())
+
+
+def matches_prompt(prompt, bubble):
+    # The accessibility heading can be abbreviated even when the body is complete.
+    parts = [value for kind, value in bubble if kind in ("Text", "Hyperlink")]
+    if not parts or not parts[0].startswith("你说"):
+        return False
+    wanted = normalize(prompt)
+    if len(parts) == 1:
+        return normalize(parts[0][2:]) == wanted
+    return normalize("".join(parts[1:])) == wanted
+
+
+def verify_query(prompt, elements, nodes, prev, q):
+    # Only inspect the last user bubble, never the preceding assistant response.
+    for i in range(q - 1, prev - 1, -1):
+        if nodes[i][0] == "Group" and "user-query-bubble" in elements[i].element_info.class_name:
+            return matches_prompt(prompt, nodes[i+1:q])
+    return False
+
+
 def steps(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace=None, files=()):
     data = sessions()
     if action == "list":
@@ -204,7 +227,6 @@ def steps(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace
     else:
         raise RuntimeError("Gemini 发送按钮未就绪，已保留草稿")
     send, = ready
-    normalize = lambda s: "".join(s.split())
     if normalize(e.get_value()) != normalize(prompt) or len(named(w, "Button", "复制提示")) != before:
         raise RuntimeError("输入或会话发生变化，已取消发送")
     if reuse:
@@ -242,7 +264,8 @@ def steps(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace
             raise RuntimeError("对话已切换")
         if not url:
             continue
-        nodes = [(x.element_info.control_type, x.window_text().strip()) for x in w.descendants()]
+        elements = w.descendants()
+        nodes = [(x.element_info.control_type, x.window_text().strip()) for x in elements]
         queries = [i for i, n in enumerate(nodes) if n == ("Button", "复制提示")]
         if len(queries) <= before:
             continue
@@ -250,8 +273,20 @@ def steps(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace
             raise RuntimeError("无法确认最新一轮对话")
         q = queries[-1]
         prev = queries[-2]+1 if before else 0
-        if not any(k == "Text" and normalize(v) == normalize("你说" + prompt) for k,v in nodes[prev:q]):
-            raise RuntimeError("不能核对原始提示，拒绝返回其他对话")
+        if not verify_query(prompt, elements, nodes, prev, q):
+            for _ in range(3):
+                time.sleep(.5)
+                elements = w.descendants()
+                nodes = [(x.element_info.control_type, x.window_text().strip()) for x in elements]
+                queries = [i for i, n in enumerate(nodes) if n == ("Button", "复制提示")]
+                if len(queries) != before + 1 or current(w) != url:
+                    raise RuntimeError("核对提示时对话发生变化")
+                q = queries[-1]
+                prev = queries[-2]+1 if before else 0
+                if verify_query(prompt, elements, nodes, prev, q):
+                    break
+            else:
+                raise RuntimeError("已发送，但无法核对该轮完整提示，请检查 Gemini，勿重复发送")
         if not expected:
             if sid is not None:
                 if any(r["url"] == url for r in data.values()):
