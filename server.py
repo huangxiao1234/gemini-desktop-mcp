@@ -1,4 +1,4 @@
-import sys
+﻿import sys
 sys.coinit_flags = 0
 import os
 import json
@@ -122,7 +122,7 @@ def fresh(w, task):
     select_mode(w, task)
 
 
-def request(action, sid, prompt="", timeout=300, task=True):
+def request(action, sid, prompt="", timeout=300, task=True, cancel=None):
     data = sessions()
     if action == "list":
         return [{"session_id": k, "mode": "task_neon" if v["task"] else "chat"}
@@ -165,10 +165,15 @@ def request(action, sid, prompt="", timeout=300, task=True):
     expected = row["url"] if reuse else None
     if current(w) != expected:
         raise RuntimeError("对话已切换，未发送")
+    if cancel and cancel.is_set():
+        raise RuntimeError("Cancelled")
     send.invoke()
     end = time.monotonic() + min(600, max(10, timeout))
     while time.monotonic() < end:
-        time.sleep(1)
+        if cancel and cancel.wait(1):
+            raise RuntimeError("Cancelled")
+        if not cancel:
+            time.sleep(1)
         url = current(w)
         if expected and url != expected:
             raise RuntimeError("对话已切换")

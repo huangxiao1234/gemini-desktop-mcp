@@ -74,3 +74,12 @@ py -3.14 -m venv .venv
 本地 %LOCALAPPDATA%\GeminiDesktopMCP\sessions.json 保存名称、对话链接和模式，不保存消息正文。请勿公开此文件。恢复依赖桌面版历史链接；若侧栏没有加载目标，请手动打开原对话后重试。无法验证时不会自动另开对话。上下文长度由 Gemini 决定。
 
 运行 python test_session.py 会向 Google 发送三条测试消息，并保留测试会话。每一步均重启 MCP 进程，以验证切换对话后是否仍能取回随机测试词。
+
+## T3 Code 本地 ACP Provider
+
+在 T3 Code 的 Provider 设置中添加本地 ACP，名称可用 Gemini Desktop。命令选择本仓库虚拟环境的 python.exe，参数依次为 -X、utf8 和 desktop_acp.py 的绝对路径。选择 Neon (Task) 后直接发送文本，无需调用 MCP 或填写会话名。
+
+- 首次发送创建任务，后续轮次使用相同的 ACP sessionId。若宿主提供 T3CODE_THREAD_ID，会以其摘要生成稳定标识，否则通过 session/resume 恢复宿主保存的标识。
+- 只接收从启用该 Provider 后发送的文本，不导入其他 Provider 的消息或本地工作区，不执行 T3 工具。回复完成后整段返回。请注意当前 Google 账户可能已授权桌面端工具。
+- 同一桌面一次只能执行一个请求。取消会停止等待，已经发送的任务可能仍在 Gemini 中运行。保留本地映射以便恢复。删除映射后再次发送会创建新对话。
+- 运行 python test_acp.py 可离线检查线程标识和恢复路由。
