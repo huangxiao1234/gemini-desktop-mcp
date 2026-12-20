@@ -1,5 +1,8 @@
-﻿"""Local ACP provider for Gemini Desktop. All protocol traffic is JSON Lines."""
+"""Local ACP provider for Gemini Desktop. All protocol traffic is JSON Lines."""
 import hashlib
+import tempfile
+from pathlib import Path
+import desktop_files
 import json
 import os
 import re
@@ -12,6 +15,7 @@ import server
 output_lock = threading.Lock()
 active = {}
 known = set()
+roots = {}
 model = {"currentModelId": "neon", "availableModels": [{"modelId": "neon", "name": "Neon (Task)"}]}
 
 
@@ -24,12 +28,15 @@ def fail(rid, message, code=-32602):
     emit(id=rid, error={"code": code, "message": message})
 
 
-def turn(rid, sid, text, cancel):
+def turn(rid, sid, blocks, cancel):
     import pythoncom
     pythoncom.CoInitializeEx(0)
     try:
         action = "continue" if sid in server.sessions() else "new"
-        answer = server.run_request(action, sid, text, 600, True, cancel)
+        with tempfile.TemporaryDirectory(prefix="t3-gemini-") as temp:
+            root = roots.get(sid)
+            text, files = desktop_files.unpack(blocks, root, Path(temp))
+            answer = server.run_request(action, sid, text, 600, True, cancel, root, files)
         if not cancel.is_set():
             emit(method="session/update", params={"sessionId": sid, "update": {
                 "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}}})
@@ -54,16 +61,20 @@ def handle(msg):
     rid = msg["id"]
     if method == "initialize":
         result = {"protocolVersion": 1, "agentInfo": {"name": "gemini-desktop", "version": "1.0.0"},
-                  "agentCapabilities": {"sessionCapabilities": {"resume": {}}}, "authMethods": []}
+                  "agentCapabilities": {"promptCapabilities": {"image": True, "embeddedContext": True}, "sessionCapabilities": {"resume": {}}}, "authMethods": []}
     elif method == "session/new":
         thread = os.getenv("T3CODE_THREAD_ID", "").strip()
         key = hashlib.sha256(thread.encode()).hexdigest()[:32] if thread else uuid.uuid4().hex
         sid = "acp-" + key
+        cwd = params.get("cwd")
+        roots[sid] = Path(cwd).resolve(strict=True) if cwd else None
         known.add(sid)
         result = {"sessionId": sid, "models": model}
     elif method == "session/resume":
         if not re.fullmatch(r"acp-[a-f0-9]{32}", sid or ""):
             return fail(rid, "Invalid Gemini Desktop session")
+        cwd = params.get("cwd")
+        roots[sid] = Path(cwd).resolve(strict=True) if cwd else None
         known.add(sid)
         result = {"models": model}
     elif sid not in known:
@@ -72,13 +83,10 @@ def handle(msg):
         result = {}
     elif method == "session/prompt":
         blocks = params.get("prompt", [])
-        if any(b.get("type") != "text" for b in blocks):
-            return fail(rid, "Gemini Desktop accepts text only")
         if active:
             return fail(rid, "Gemini Desktop is busy")
-        text = "\n".join(b["text"] for b in blocks)
         active[sid] = threading.Event()
-        threading.Thread(target=turn, args=(rid, sid, text, active[sid]), daemon=True).start()
+        threading.Thread(target=turn, args=(rid, sid, blocks, active[sid]), daemon=True).start()
         return
     else:
         return fail(rid, "Unsupported ACP method", -32601)

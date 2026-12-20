@@ -1,4 +1,4 @@
-﻿import sys
+import sys
 sys.coinit_flags = 0
 import os
 import json
@@ -36,9 +36,21 @@ def editor(w):
     return e
 
 
-def idle(w):
-    if named(w, "Button", "停止回答") or named(w, "Button", "发送"):
-        raise RuntimeError("Gemini 正忙或有未发送草稿")
+def idle(w, wait=0, cancel=None):
+    deadline = time.monotonic() + wait
+    while True:
+        if cancel and cancel.is_set():
+            raise RuntimeError("Cancelled")
+        busy = named(w, "Button", "停止回答")
+        if not busy:
+            if any(x.is_enabled() for x in named(w, "Button", "发送")):
+                time.sleep(.5)
+                if any(x.is_enabled() for x in named(w, "Button", "发送")):
+                    raise RuntimeError("Gemini 有未发送文字或附件，已保留。请发送或移除草稿后重试。")
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Gemini 仍在生成回答，请在完成后重试。未中断已有任务。")
+        time.sleep(1)
 
 
 def select_mode(w, task):
@@ -122,7 +134,7 @@ def fresh(w, task):
     select_mode(w, task)
 
 
-def request(action, sid, prompt="", timeout=300, task=True, cancel=None):
+def request(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace=None, files=()):
     data = sessions()
     if action == "list":
         return [{"session_id": k, "mode": "task_neon" if v["task"] else "chat"}
@@ -130,6 +142,8 @@ def request(action, sid, prompt="", timeout=300, task=True, cancel=None):
     if sid is not None and (not sid.strip() or len(sid) > 128):
         raise ValueError("session_id 需为 1 到 128 个字符")
     row = data.get(sid)
+    if row and workspace and row.get("workspace") != str(workspace):
+        raise RuntimeError("原对话未绑定此项目，请新建 T3 线程")
     if action == "new" and row:
         raise ValueError("会话已存在，请使用 gemini_continue")
     if action in ("continue", "resume", "reset") and not row:
@@ -137,7 +151,7 @@ def request(action, sid, prompt="", timeout=300, task=True, cancel=None):
     if action != "resume" and not prompt.strip():
         raise ValueError("消息不能为空")
     w = window()
-    idle(w)
+    idle(w, min(120, timeout) if action != "resume" else 0, cancel)
     reuse = row and action != "reset"
     if row:
         task = row["task"]
@@ -150,10 +164,28 @@ def request(action, sid, prompt="", timeout=300, task=True, cancel=None):
     before = len(named(w, "Button", "复制提示"))
     if not reuse and (before or current(w)):
         raise RuntimeError("无法确认空白对话")
+    if workspace or files:
+        import desktop_files
+        if workspace:
+            attached = named(w, "Button", "移除附加的文件夹")
+            if not attached:
+                desktop_files.folder(w, workspace)
+            elif not reuse or not named(w, "Button", workspace.name):
+                raise RuntimeError("Gemini 已附加其他文件夹，请检查后重试")
+        for path in files:
+            if cancel and cancel.is_set():
+                raise RuntimeError("Cancelled")
+            desktop_files.upload(w, path)
     e = editor(w)
     e.set_edit_text(prompt)
-    time.sleep(.6)
-    send, = named(w, "Button", "发送")
+    for _ in range(60):
+        time.sleep(.5)
+        ready = [x for x in named(w, "Button", "发送") if x.is_enabled()]
+        if ready:
+            break
+    else:
+        raise RuntimeError("Gemini 发送按钮未就绪，已保留草稿")
+    send, = ready
     normalize = lambda s: "".join(s.split())
     if normalize(e.get_value()) != normalize(prompt) or len(named(w, "Button", "复制提示")) != before:
         raise RuntimeError("输入或会话发生变化，已取消发送")
@@ -193,7 +225,7 @@ def request(action, sid, prompt="", timeout=300, task=True, cancel=None):
             if sid is not None:
                 if any(r["url"] == url for r in data.values()):
                     raise RuntimeError("该对话已有绑定")
-                data[sid] = {"url": url, "task": task}
+                data[sid] = {"url": url, "task": task, "workspace": str(workspace) if workspace else None}
                 save(data)
             expected = url
         if ("Button", "停止回答") in nodes or ("Button", "答得好") not in nodes[q:] or ("Text", "Gemini 说") not in nodes[q:]:
