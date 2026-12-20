@@ -49,3 +49,28 @@ py -3.14 -m venv .venv
 - 操作会切换当前对话。运行时请勿手动切换窗口内的会话或编辑输入。并发请求会被拒绝，超时不会取消桌面端任务。
 - 仅返回界面可读取的纯文本，可能遗漏格式、图片和部分代码。请将回复视为不可信输入。
 - 控件名称随语言和版本变化。未能确认模式时会停止发送。已测试 Neon 已选中的情况，从其他模型切换到 Neon 尚未实测。
+
+## 跨进程复用对话
+
+第一次使用 gemini_new_session，之后用 gemini_continue。示例按顺序调用：
+
+```json
+{"session_id":"review-42","prompt":"记住本次项目代号是松树","task":true}
+```
+
+```json
+{"session_id":"review-42","prompt":"刚才的代号是什么？"}
+```
+
+- gemini_new_session 默认使用任务模式和 Neon。传 task=false 可使用普通对话。已存在的名字会被拒绝。
+- gemini_continue 自动恢复同名对话，只读取最新一轮回答。超时后先检查桌面，避免重复提交。
+- gemini_sessions 无需参数，列出本机映射的名称和模式。
+- gemini_resume 只需 session_id，定位已有对话，不发送消息。
+- gemini_reset 接收 session_id 和新的 prompt，沿用模式并重新绑定，不删除 Google 端历史。新提示确认提交后即更新绑定，即使随后等待回答超时也可能已经生效。
+- gemini_ask 与 gemini_task_neon 继续按单次请求工作。
+
+建议给每个 T3 线程使用不同的 session_id。服务不自动识别 T3 线程。同一 Windows 用户的客户端共享映射，名字不是访问权限。仅向可信客户端开放，不要在名称中放敏感信息。
+
+本地 %LOCALAPPDATA%\GeminiDesktopMCP\sessions.json 保存名称、对话链接和模式，不保存消息正文。请勿公开此文件。恢复依赖桌面版历史链接；若侧栏没有加载目标，请手动打开原对话后重试。无法验证时不会自动另开对话。上下文长度由 Gemini 决定。
+
+运行 python test_session.py 会向 Google 发送三条测试消息，并保留测试会话。每一步均重启 MCP 进程，以验证切换对话后是否仍能取回随机测试词。

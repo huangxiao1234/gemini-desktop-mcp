@@ -7,3 +7,5 @@ __pycache__/
 *.key
 .vscode/
 .idea/
+sessions.json
+sessions.tmp
