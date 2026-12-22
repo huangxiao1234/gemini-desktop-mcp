@@ -30,13 +30,75 @@ def window():
     return matches[0]
 
 
+def restore_window():
+    w = window()
+    if w.is_minimized():
+        try:
+            w.restore()
+        except Exception as exc:
+            raise RuntimeError("无法恢复 Gemini Desktop 窗口，请手动还原窗口后重试") from exc
+        time.sleep(2.0)
+        w = window()
+        if w.is_minimized():
+            raise RuntimeError("无法恢复 Gemini Desktop 窗口，请手动还原窗口后重试")
+    return w
+
+
 def named(w, kind, name):
     return [x for x in w.descendants(control_type=kind) if x.window_text().strip() == name]
 
 
-def editor(w):
-    e, = w.descendants(control_type="Edit")
-    return e
+def _lookup_error(label, count):
+    return RuntimeError(
+        f"未找到唯一的{label}（实际找到 {count} 个）。请确认 Gemini Desktop 窗口已恢复且页面已加载后重试。")
+
+
+def one(items, label):
+    items = list(items)
+    if len(items) != 1:
+        raise _lookup_error(label, len(items))
+    return items[0]
+
+
+def wait_one(produce, label, timeout=6.0, interval=0.2, cancel=None):
+    deadline = time.monotonic() + timeout
+    while True:
+        items = list(produce())
+        if len(items) == 1:
+            return items[0]
+        if cancel and cancel.is_set():
+            raise RuntimeError("Cancelled")
+        if time.monotonic() >= deadline:
+            raise _lookup_error(label, len(items))
+        time.sleep(interval)
+
+
+def workspace_has_content(root):
+    try:
+        root = Path(root)
+        return root.is_dir() and any(root.iterdir())
+    except OSError:
+        return False
+
+
+def should_attach_workspace(root):
+    root = Path(root)
+    if not workspace_has_content(root):
+        return False
+    t3_home = os.environ.get("T3CODE_HOME", "").strip()
+    if t3_home:
+        try:
+            scratch = (Path(t3_home) / "scratch").resolve()
+            resolved = root.resolve()
+            if resolved == scratch or scratch in resolved.parents:
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def editor(w, cancel=None):
+    return wait_one(lambda: w.descendants(control_type="Edit"), "输入框", cancel=cancel)
 
 
 def idle(w, wait=0, cancel=None):
@@ -56,29 +118,42 @@ def idle(w, wait=0, cancel=None):
         time.sleep(1)
 
 
-def select_mode(w, task):
-    target, = named(w, "Button", "任务" if task else "对话")
+def select_mode(w, task, cancel=None):
+    label = "“任务”按钮" if task else "“对话”按钮"
+    target = wait_one(lambda: named(w, "Button", "任务" if task else "对话"), label, cancel=cancel)
     if target.get_toggle_state() != 1:
         target.toggle()
         time.sleep(.6)
     if task:
-        selector, = [b for b in w.descendants(control_type="Button")
-                     if b.window_text().startswith("打开模式选择器，当前模式为")]
+        selector = wait_one(
+            lambda: [b for b in w.descendants(control_type="Button")
+                     if b.window_text().startswith("打开模式选择器，当前模式为")],
+            "模式选择器按钮", cancel=cancel)
         if not selector.window_text().endswith("“Neon”"):
             selector.invoke()
             time.sleep(.5)
-            neon, = [r for r in w.descendants(control_type="RadioButton")
-                     if r.window_text().strip().split()[-1:] == ["Neon"]]
+            neon = wait_one(
+                lambda: [r for r in w.descendants(control_type="RadioButton")
+                         if r.window_text().strip().split()[-1:] == ["Neon"]],
+                "Neon 模式选项", timeout=5.0, cancel=cancel)
             neon.select()
             time.sleep(.6)
-    verify_mode(w, task)
+    verify_mode(w, task, cancel=cancel)
 
 
-def verify_mode(w, task):
-    target, = named(w, "Button", "任务" if task else "对话")
-    if target.get_toggle_state() != 1 or (task and not named(
-            w, "Button", "打开模式选择器，当前模式为“Neon”")):
+def verify_mode(w, task, cancel=None):
+    label = "“任务”按钮" if task else "“对话”按钮"
+    target = wait_one(lambda: named(w, "Button", "任务" if task else "对话"), label, cancel=cancel)
+    if target.get_toggle_state() != 1:
         raise RuntimeError("无法确认对话类型或模型，已取消发送")
+    if task:
+        deadline = time.monotonic() + 3.0
+        while not named(w, "Button", "打开模式选择器，当前模式为“Neon”"):
+            if cancel and cancel.is_set():
+                raise RuntimeError("Cancelled")
+            if time.monotonic() >= deadline:
+                raise RuntimeError("无法确认对话类型或模型，已取消发送")
+            time.sleep(.2)
 
 
 STORE = Path(os.environ["LOCALAPPDATA"]) / "GeminiDesktopMCP" / "sessions.json"
@@ -120,7 +195,7 @@ def guard(w):
         raise RuntimeError("请先关闭 Gemini 弹窗")
 
 
-def restore(w, row, reading=False):
+def restore(w, row, reading=False, cancel=None):
     url = row["url"]
     if current(w) != url:
         links = [x for x in w.descendants(control_type="Hyperlink") if address(x) == url]
@@ -129,24 +204,28 @@ def restore(w, row, reading=False):
         links[0].invoke()
     for _ in range(25):
         time.sleep(.4)
+        if cancel and cancel.is_set():
+            raise RuntimeError("Cancelled")
         if current(w) == url and named(w, "Button", "复制提示") and w.descendants(control_type="Edit"):
             if not reading:
-                idle(w)
+                idle(w, cancel=cancel)
             return
     raise RuntimeError("无法恢复原会话，未发送")
 
 
-def fresh(w, task):
-    link, = named(w, "Hyperlink", "发起新对话")
+def fresh(w, task, cancel=None):
+    link = wait_one(lambda: named(w, "Hyperlink", "发起新对话"), "“发起新对话”链接", cancel=cancel)
     link.invoke()
     for _ in range(12):
         time.sleep(.4)
+        if cancel and cancel.is_set():
+            raise RuntimeError("Cancelled")
         if not named(w, "Button", "复制提示") and w.descendants(control_type="Edit"):
             break
     else:
         raise RuntimeError("无法确认新对话")
-    idle(w)
-    select_mode(w, task)
+    idle(w, cancel=cancel)
+    select_mode(w, task, cancel=cancel)
 
 
 def normalize(text):
@@ -177,6 +256,7 @@ def steps(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace
     if action == "list":
         return [{"session_id": k, "mode": "task_neon" if v["task"] else "chat"}
                 for k, v in data.items()]
+    workspace = Path(workspace) if workspace else None
     if sid is not None and (not sid.strip() or len(sid) > 128):
         raise ValueError("session_id 需为 1 到 128 个字符")
     row = data.get(sid)
@@ -188,23 +268,23 @@ def steps(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace
         raise ValueError("未知会话，请先调用 gemini_new_session")
     if action != "resume" and not prompt.strip():
         raise ValueError("消息不能为空")
-    w = window()
+    w = restore_window()
     guard(w)
     reuse = row and action != "reset"
     if row:
         task = row["task"]
     if reuse:
-        restore(w, row)
+        restore(w, row, cancel=cancel)
         if action == "resume":
             return "ready"
     else:
-        fresh(w, task)
+        fresh(w, task, cancel=cancel)
     before = len(named(w, "Button", "复制提示"))
     if not reuse and (before or current(w)):
         raise RuntimeError("无法确认空白对话")
     if workspace or files:
         import desktop_files
-        if workspace:
+        if workspace and should_attach_workspace(workspace):
             attached = named(w, "Button", "移除附加的文件夹")
             if not attached:
                 desktop_files.folder(w, workspace)
@@ -217,7 +297,7 @@ def steps(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace
     expected = row["url"] if reuse else None
     if current(w) != expected or (not files and draft(w)):
         raise RuntimeError("对话或草稿发生变化，未输入")
-    e = editor(w)
+    e = editor(w, cancel=cancel)
     e.set_edit_text(prompt)
     for _ in range(60):
         time.sleep(.5)
@@ -226,14 +306,14 @@ def steps(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace
             break
     else:
         raise RuntimeError("Gemini 发送按钮未就绪，已保留草稿")
-    send, = ready
+    send = one(ready, "“发送”按钮")
     if normalize(e.get_value()) != normalize(prompt) or len(named(w, "Button", "复制提示")) != before:
         raise RuntimeError("输入或会话发生变化，已取消发送")
     if reuse:
         if task and not named(w, "Button", "打开模式选择器，当前模式为“Neon”"):
             raise RuntimeError("原对话不在 Neon 模式，未发送")
     else:
-        verify_mode(w, task)
+        verify_mode(w, task, cancel=cancel)
     expected = row["url"] if reuse else None
     if current(w) != expected:
         raise RuntimeError("对话已切换，未发送")

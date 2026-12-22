@@ -42,7 +42,8 @@ def unpack(blocks, root, temp):
 
 
 def folder(w, root):
-    button, = server.named(w, "Button", "文件夹")
+    root = Path(root)
+    button = server.wait_one(lambda: server.named(w, "Button", "文件夹"), "“文件夹”按钮", timeout=5.0)
     button.expand()
     time.sleep(.6)
     matches = [x for x in w.descendants(control_type="ListItem")
@@ -57,22 +58,30 @@ def folder(w, root):
 
 
 def upload(w, path):
-    button, = server.named(w, "Button", "上传和工具")
+    path = Path(path)
+    button = server.wait_one(lambda: server.named(w, "Button", "上传和工具"), "“上传和工具”按钮")
     button.expand()
     time.sleep(.4)
-    entry, = [x for x in w.descendants(control_type="MenuItem") if x.window_text().startswith("上传文件")]
+    entry = server.wait_one(
+        lambda: [x for x in w.descendants(control_type="MenuItem")
+                 if x.window_text().startswith("上传文件")],
+        "“上传文件”菜单项", timeout=3.0)
     entry.invoke()
+    dialogs = []
     for _ in range(25):
         time.sleep(.25)
         dialogs = server.named(w, "Window", "打开")
         if dialogs:
             break
-    dialog, = dialogs
-    field, = [x for x in dialog.descendants(control_type="Edit") if x.element_info.automation_id == "1148"]
+    dialog = server.one(dialogs, "“打开”文件对话框")
+    field = server.wait_one(
+        lambda: [x for x in dialog.descendants(control_type="Edit")
+                 if x.element_info.automation_id == "1148"],
+        "文件名输入框", timeout=3.0)
     field.set_edit_text(str(path))
     if field.get_value() != str(path):
         raise RuntimeError("文件名校验失败")
-    server.named(dialog, "Button", "打开(O)")[0].invoke()
+    server.one(server.named(dialog, "Button", "打开(O)"), "“打开”按钮").invoke()
     for _ in range(30):
         time.sleep(.5)
         if any(x.window_text() in ("close "+path.stem, "close "+path.name) for x in w.descendants(control_type="Button")):

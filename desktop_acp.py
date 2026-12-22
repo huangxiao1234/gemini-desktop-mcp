@@ -1,6 +1,8 @@
 """Local ACP provider for Gemini Desktop. All protocol traffic is JSON Lines."""
 import hashlib
 import tempfile
+import time
+import traceback
 from pathlib import Path
 import desktop_files
 import json
@@ -28,6 +30,19 @@ def fail(rid, message, code=-32602):
     emit(id=rid, error={"code": code, "message": message})
 
 
+TRANSIENT_NEW_SESSION_ERRORS = (
+    "无法确认新对话",
+    "无法确认空白对话",
+    "对话或草稿发生变化，未输入",
+    "未找到唯一的",
+)
+
+
+def _transient_new_session_error(exc):
+    message = str(exc)
+    return any(marker in message for marker in TRANSIENT_NEW_SESSION_ERRORS)
+
+
 def turn(rid, sid, blocks, cancel):
     import pythoncom
     pythoncom.CoInitializeEx(0)
@@ -36,7 +51,16 @@ def turn(rid, sid, blocks, cancel):
         with tempfile.TemporaryDirectory(prefix="t3-gemini-") as temp:
             root = roots.get(sid)
             text, files = desktop_files.unpack(blocks, root, Path(temp))
-            answer = server.run_request(action, sid, text, 600, True, cancel, root, files)
+            for attempt in range(2):
+                try:
+                    answer = server.run_request(action, sid, text, 600, True, cancel, root, files)
+                    break
+                except RuntimeError as exc:
+                    if (attempt == 0 and action == "new" and not cancel.is_set()
+                            and sid not in server.sessions() and _transient_new_session_error(exc)):
+                        time.sleep(2.0)
+                        continue
+                    raise
         if not cancel.is_set():
             emit(method="session/update", params={"sessionId": sid, "update": {
                 "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}}})
@@ -45,6 +69,10 @@ def turn(rid, sid, blocks, cancel):
         if cancel.is_set():
             emit(id=rid, result={"stopReason": "cancelled"})
         else:
+            try:
+                traceback.print_exc(file=sys.stderr)
+            except Exception:
+                pass
             fail(rid, str(exc), -32603)
     finally:
         active.pop(sid, None)
