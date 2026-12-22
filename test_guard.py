@@ -86,5 +86,54 @@ class AcpRetryTest(unittest.TestCase):
         self.assertIn("error", out.call_args.kwargs)
 
 
+class _SidebarButton:
+    def __init__(self, state):
+        self.state = state
+
+    def invoke(self):
+        raise RuntimeError("no invoke")
+
+    def toggle(self):
+        raise RuntimeError("no toggle")
+
+    def expand(self):
+        raise RuntimeError("no expand")
+
+    def click_input(self):
+        self.state["open"] = True
+
+
+class _SidebarWindow:
+    def __init__(self):
+        self.focused = False
+
+    def set_focus(self):
+        self.focused = True
+
+    def descendants(self, **kwargs):
+        return []
+
+
+class SidebarTest(unittest.TestCase):
+    def test_ensure_history_sidebar_opens_via_click(self):
+        state = {"open": False}
+        button = _SidebarButton(state)
+        window = _SidebarWindow()
+
+        def fake_named(w, kind, name):
+            if name == "关闭边栏":
+                return [object()] if state["open"] else []
+            if name == "打开边栏":
+                return [] if state["open"] else [button]
+            return []
+
+        with patch.object(server, "named", side_effect=fake_named), \
+                patch.object(server, "address", return_value=None), \
+                patch.object(server.time, "sleep"):
+            self.assertTrue(server.ensure_history_sidebar(window))
+        self.assertTrue(state["open"])
+        self.assertTrue(window.focused)
+
+
 if __name__ == "__main__":
     unittest.main()

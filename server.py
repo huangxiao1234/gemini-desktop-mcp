@@ -195,10 +195,50 @@ def guard(w):
         raise RuntimeError("请先关闭 Gemini 弹窗")
 
 
+def _history_sidebar_open(w):
+    if named(w, "Button", "关闭边栏"):
+        return True
+    return any(address(x) for x in w.descendants(control_type="Hyperlink"))
+
+
+def ensure_history_sidebar(w, cancel=None):
+    if _history_sidebar_open(w):
+        return True
+    buttons = named(w, "Button", "打开边栏")
+    if len(buttons) != 1:
+        return False
+    button = buttons[0]
+    for action in ("invoke", "toggle", "expand", None):
+        if action is None:
+            try:
+                w.set_focus()
+            except Exception:
+                pass
+            try:
+                button.click_input()
+            except Exception:
+                return False
+        else:
+            try:
+                getattr(button, action)()
+            except Exception:
+                continue
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if cancel and cancel.is_set():
+                raise RuntimeError("Cancelled")
+            if _history_sidebar_open(w):
+                return True
+            time.sleep(.2)
+    return False
+
+
 def restore(w, row, reading=False, cancel=None):
     url = row["url"]
     if current(w) != url:
         links = [x for x in w.descendants(control_type="Hyperlink") if address(x) == url]
+        if not links and ensure_history_sidebar(w, cancel=cancel):
+            links = [x for x in w.descendants(control_type="Hyperlink") if address(x) == url]
         if len(links) != 1:
             raise RuntimeError("原对话不在可见历史中，请在桌面版手动打开后重试")
         links[0].invoke()
@@ -269,6 +309,7 @@ def steps(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace
     if action != "resume" and not prompt.strip():
         raise ValueError("消息不能为空")
     w = restore_window()
+    ensure_history_sidebar(w, cancel=cancel)
     guard(w)
     reuse = row and action != "reset"
     if row:
@@ -279,6 +320,8 @@ def steps(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace
             return "ready"
     else:
         fresh(w, task, cancel=cancel)
+        if not ensure_history_sidebar(w, cancel=cancel):
+            raise RuntimeError("Gemini 历史侧栏未展开，无法确认历史对话链接，已取消发送")
     before = len(named(w, "Button", "复制提示"))
     if not reuse and (before or current(w)):
         raise RuntimeError("无法确认空白对话")
@@ -375,6 +418,7 @@ def steps(action, sid, prompt="", timeout=300, task=True, cancel=None, workspace
                 save(data)
             expected = url
         if not released:
+            ensure_history_sidebar(w, cancel=cancel)
             released = any(address(link) == url for link in w.descendants(control_type="Hyperlink"))
         if ("Button", "停止回答") in nodes or ("Button", "答得好") not in nodes[q:] or ("Text", "Gemini 说") not in nodes[q:]:
             continue
